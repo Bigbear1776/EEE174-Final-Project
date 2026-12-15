@@ -1,55 +1,69 @@
 /*
  * stm32_lcd_i2c.c
  *
- * This file contains the implementation of the LCD I2C library.
+ * This file contains the lower-level LCD driver.
  *
- * The library communicates with an HD44780-compatible LCD through
- * a PCF8574 I2C backpack using the STM32 HAL library.
+ * The STM32 does not connect directly to every LCD control pin.
+ * Instead, it communicates with a PCF8574 I2C backpack. The backpack
+ * converts the I2C messages into the individual signals required by
+ * the HD44780 LCD controller.
+ *
+ * The LCD is operated in 4-bit mode, meaning each 8-bit command or
+ * character is split into two separate 4-bit transmissions.
  *
  * Adapted for:
  * Cold Plunge Controller
  * STM32F303K8
  */
 
-
-/* Include the LCD library header file. */
 #include "stm32_lcd_i2c.h"
 
 
 /*
- * PCF8574 control-bit definitions.
+ * PCF8574 output-bit assignments.
  *
- * These bits control the signals sent from the I2C backpack
- * to the LCD.
+ * The PCF8574 has eight output pins. Each bit below represents one
+ * signal connected from the I2C backpack to the LCD.
+ *
+ * LCD_RS:
+ * Selects whether the LCD receives a command or displayed data.
+ *
+ * LCD_RW:
+ * Selects reading or writing. This driver only writes, so this bit
+ * is defined for reference but is not actively used.
+ *
+ * LCD_ENABLE:
+ * The LCD reads the data when this signal is pulsed high and low.
+ *
+ * LCD_BACKLIGHT:
+ * Controls the LCD backlight.
  */
-#define LCD_RS         0x01U  /* Register Select: 0 = command, 1 = data */
-#define LCD_RW         0x02U  /* Read/write control bit */
-#define LCD_ENABLE     0x04U  /* Enable pulse control bit */
-#define LCD_BACKLIGHT  0x08U  /* LCD backlight control bit */
+#define LCD_RS         0x01U
+#define LCD_RW         0x02U
+#define LCD_ENABLE     0x04U
+#define LCD_BACKLIGHT  0x08U
 
 
 /*
- * Maximum amount of time to wait for an I2C transmission.
+ * Maximum time allowed for one I2C transmission.
  *
- * The value is measured in milliseconds.
+ * If the LCD backpack does not respond within this time,
+ * the STM32 HAL function reports a timeout error.
  */
 #define LCD_I2C_TIMEOUT 100U
 
 
 /*
- * Sends one 4-bit nibble to the LCD.
+ * Sends one 4-bit value to the LCD.
  *
- * The LCD receives data by using an enable pulse:
+ * The LCD reads data during the enable pulse. Therefore, the driver:
  *
- * 1. Place the data on the I2C output.
- * 2. Set the enable bit.
- * 3. Clear the enable bit.
+ * 1. Places the data and control bits on the backpack.
+ * 2. Raises the enable signal.
+ * 3. Lowers the enable signal.
  *
- * lcd:
- * Pointer to the LCD handle structure.
- *
- * nibble:
- * The upper four bits containing the LCD data.
+ * This three-step sequence acts like pressing a very fast button
+ * to tell the LCD, "Read the data that is currently available."
  *
  * mode:
  * 0 = command mode.
@@ -61,7 +75,9 @@ static void LCD_WriteNibble(
     uint8_t mode)
 {
     /*
-     * Stop immediately if the LCD handle is invalid.
+     * A NULL pointer means there is no valid LCD structure to use.
+     * Returning here prevents the microcontroller from accessing
+     * invalid memory.
      */
     if (lcd == NULL)
     {
@@ -70,10 +86,9 @@ static void LCD_WriteNibble(
 
 
     /*
-     * Stop sending data if a previous LCD operation failed.
-     *
-     * The last_status value must be initialized to HAL_OK
-     * before the LCD is used.
+     * If an earlier I2C operation failed, do not continue sending
+     * additional data. This keeps one communication error from
+     * producing a chain of unpredictable LCD commands.
      */
     if (lcd->last_status != HAL_OK)
     {
@@ -82,10 +97,14 @@ static void LCD_WriteNibble(
 
 
     /*
-     * Construct the byte sent to the PCF8574.
+     * Build the byte that will be sent to the PCF8574.
      *
-     * The LCD data occupies the upper four bits.
-     * The lower bits control RS and the backlight.
+     * The LCD data uses the upper four bits. The lower bits contain
+     * the register-select and backlight controls.
+     *
+     * The RS bit is especially important:
+     * - RS = 0 means the byte is an LCD instruction.
+     * - RS = 1 means the byte is a character to display.
      */
     uint8_t data = (nibble & 0xF0U)
                  | (mode ? LCD_RS : 0U)
@@ -93,7 +112,11 @@ static void LCD_WriteNibble(
 
 
     /*
-     * The three transmitted bytes create the LCD enable pulse.
+     * These three bytes create the enable pulse:
+     *
+     * tx[0]: Data is placed on the LCD inputs.
+     * tx[1]: Enable goes high, telling the LCD to read the data.
+     * tx[2]: Enable goes low, completing the pulse.
      */
     uint8_t tx[3];
 
@@ -103,10 +126,10 @@ static void LCD_WriteNibble(
 
 
     /*
-     * Send the enable-pulse sequence to the LCD backpack.
+     * Send the complete enable-pulse sequence to the I2C backpack.
      *
-     * The result is saved so later functions can determine
-     * whether the transmission succeeded.
+     * The HAL result is saved in last_status so the rest of the
+     * library can determine whether the transmission worked.
      */
     lcd->last_status = HAL_I2C_Master_Transmit(
         lcd->hi2c,
@@ -119,23 +142,14 @@ static void LCD_WriteNibble(
 
 
 /*
- * Sends one complete 8-bit command or character to the LCD.
+ * Sends one complete 8-bit LCD value.
  *
- * Because the LCD is operating in 4-bit mode, the byte is split
- * into two separate nibbles:
+ * Even though commands and characters are eight bits, the LCD is
+ * configured for 4-bit operation. The byte must therefore be sent
+ * in two pieces:
  *
- * 1. Upper nibble.
- * 2. Lower nibble.
- *
- * lcd:
- * Pointer to the LCD handle structure.
- *
- * value:
- * Command or character byte.
- *
- * mode:
- * 0 = command mode.
- * 1 = character-data mode.
+ * First:  upper four bits.
+ * Second: lower four bits shifted into the upper position.
  */
 static void LCD_SendByte(
     LCD_I2C_HandleTypeDef *lcd,
@@ -143,45 +157,50 @@ static void LCD_SendByte(
     uint8_t mode)
 {
     /*
-     * Send the upper four bits first.
+     * Send the upper half of the byte first.
      */
     LCD_WriteNibble(lcd, value & 0xF0U, mode);
 
 
     /*
-     * Shift the lower four bits into the upper position
-     * before sending them to the LCD.
+     * Move the lower four bits into the upper four-bit position.
+     *
+     * For example:
+     * 0x41 becomes:
+     * - Upper nibble: 0x40
+     * - Lower nibble shifted left: 0x10
      */
     LCD_WriteNibble(lcd, (uint8_t)(value << 4), mode);
 }
 
 
 /*
- * Sends a command instruction to the LCD.
+ * Sends an instruction to the LCD.
  *
- * Examples:
- * 0x01 = Clear display.
- * 0x02 = Return cursor home.
+ * Commands change the LCD's behavior. For example:
  *
- * lcd:
- * Pointer to the LCD handle structure.
- *
- * cmd:
- * LCD command byte.
+ * 0x01 = Clear the display.
+ * 0x02 = Return the cursor home.
+ * 0x06 = Move the cursor right after each character.
+ * 0x0C = Turn the display on and the cursor off.
+ * 0x28 = Select 4-bit, two-line operation.
  */
 void LCD_I2C_Command(
     LCD_I2C_HandleTypeDef *lcd,
     uint8_t cmd)
 {
     /*
-     * Send the command in command mode.
+     * Send the command with RS set to zero.
+     * This tells the LCD that the byte is an instruction,
+     * not a character to display.
      */
     LCD_SendByte(lcd, cmd, 0U);
 
 
     /*
-     * Clear-display and return-home commands require
-     * additional processing time inside the LCD.
+     * Clearing the display and returning home take longer than
+     * normal commands because the LCD must internally erase or
+     * reposition its display memory.
      */
     if (cmd == 0x01U || cmd == 0x02U)
     {
@@ -193,11 +212,9 @@ void LCD_I2C_Command(
 /*
  * Writes one character to the LCD.
  *
- * lcd:
- * Pointer to the LCD handle structure.
- *
- * data:
- * Character to display.
+ * Character data is sent with RS set to one. The LCD interprets
+ * the byte as a character and places it at the current cursor
+ * position.
  */
 void LCD_I2C_WriteChar(
     LCD_I2C_HandleTypeDef *lcd,
@@ -211,20 +228,18 @@ void LCD_I2C_WriteChar(
 
 
 /*
- * Writes a null-terminated string to the LCD.
+ * Writes a complete C string to the LCD.
  *
- * lcd:
- * Pointer to the LCD handle structure.
- *
- * str:
- * Pointer to the string that will be displayed.
+ * C strings end with a special null character, '\0'. The function
+ * continues sending characters until it reaches that terminator
+ * or an I2C error occurs.
  */
 void LCD_I2C_Print(
     LCD_I2C_HandleTypeDef *lcd,
     const char *str)
 {
     /*
-     * Check whether the LCD handle or string pointer is invalid.
+     * Check both pointers before using them.
      */
     if (lcd == NULL || str == NULL)
     {
@@ -238,9 +253,11 @@ void LCD_I2C_Print(
 
 
     /*
-     * Send each character until the null terminator is reached.
+     * Send one character at a time.
      *
-     * Stop if an I2C error occurs.
+     * The LCD cursor automatically moves to the next position
+     * after each character because the entry-mode command enabled
+     * automatic cursor incrementing.
      */
     while (*str != '\0' && lcd->last_status == HAL_OK)
     {
@@ -251,27 +268,25 @@ void LCD_I2C_Print(
 
 
 /*
- * Clears all text from the LCD display.
+ * Clears the entire LCD display.
+ *
+ * The LCD's clear command is 0x01. The lower-level command function
+ * also supplies the extra delay required by this command.
  */
 void LCD_I2C_Clear(
     LCD_I2C_HandleTypeDef *lcd)
 {
-    /*
-     * The clear-display command is 0x01.
-     */
     LCD_I2C_Command(lcd, 0x01U);
 }
 
 
 /*
- * Moves the LCD cursor to a specified row and column.
+ * Moves the LCD cursor to a selected row and column.
  *
- * Row and column numbering begin at zero.
- *
- * For a 16x2 LCD:
- * - Row 0 contains the top line.
- * - Row 1 contains the bottom line.
- * - Columns range from 0 through 15.
+ * The LCD does not use a simple row-and-column coordinate system
+ * internally. Instead, each character position has a DDRAM address.
+ * These row offsets convert a readable row number into the correct
+ * internal LCD memory address.
  */
 void LCD_I2C_SetCursor(
     LCD_I2C_HandleTypeDef *lcd,
@@ -279,22 +294,23 @@ void LCD_I2C_SetCursor(
     uint8_t col)
 {
     /*
-     * Starting DDRAM addresses for common LCD rows.
+     * Starting DDRAM address for each possible LCD row.
      *
-     * These values allow the same function to support
-     * different LCD sizes.
+     * For a normal 16x2 display:
+     * - Row 0 begins at address 0x00.
+     * - Row 1 begins at address 0x40.
      */
     static const uint8_t row_offsets[] =
     {
-        0x00U,  /* Row 0 */
-        0x40U,  /* Row 1 */
-        0x14U,  /* Row 2 */
-        0x54U   /* Row 3 */
+        0x00U,
+        0x40U,
+        0x14U,
+        0x54U
     };
 
 
     /*
-     * Check that the LCD handle is valid.
+     * Make sure a valid LCD structure was provided.
      */
     if (lcd == NULL)
     {
@@ -303,10 +319,11 @@ void LCD_I2C_SetCursor(
 
 
     /*
-     * Check that the selected row and column are valid.
+     * Reject positions outside the supported range.
      *
-     * The current limits support displays up to 4 rows
-     * and 20 columns.
+     * These limits allow the driver to support displays up to
+     * four rows and twenty columns. The application adapter
+     * limits the position to the actual 16x2 display.
      */
     if (row >= 4U || col >= 20U)
     {
@@ -316,10 +333,11 @@ void LCD_I2C_SetCursor(
 
 
     /*
-     * Set the DDRAM address.
+     * The command 0x80 tells the LCD that the following value is
+     * a DDRAM cursor address.
      *
-     * The 0x80 command tells the LCD that the following
-     * value is a cursor-position address.
+     * Adding the row offset and column produces the exact location
+     * where the next character will be written.
      */
     LCD_I2C_Command(
         lcd,
@@ -329,18 +347,19 @@ void LCD_I2C_SetCursor(
 
 
 /*
- * Initializes the LCD in 4-bit mode.
+ * Initializes the LCD and places it into 4-bit mode.
  *
- * This function performs the required HD44780 startup sequence.
- *
- * lcd:
- * Pointer to the LCD handle structure.
+ * When power is first applied, the LCD may not know whether it
+ * should communicate using 8 bits or 4 bits. The startup sequence
+ * begins by sending special nibbles that force the LCD into a
+ * known state before normal commands are used.
  */
 void LCD_I2C_Init(
     LCD_I2C_HandleTypeDef *lcd)
 {
     /*
-     * Stop if the LCD handle is invalid.
+     * Do not continue if the handle does not point to a valid
+     * LCD configuration.
      */
     if (lcd == NULL)
     {
@@ -349,22 +368,25 @@ void LCD_I2C_Init(
 
 
     /*
-     * Make sure the first initialization attempt can run.
+     * Reset the status before beginning initialization.
+     *
+     * This is important because LCD_WriteNibble() refuses to send
+     * anything if last_status contains an old error.
      */
     lcd->last_status = HAL_OK;
 
 
     /*
-     * Wait for the LCD to finish powering on.
+     * Give the LCD time to finish its power-on reset.
      */
     HAL_Delay(50U);
 
 
     /*
-     * Send the HD44780 initialization sequence.
+     * Send the first part of the HD44780 startup sequence.
      *
-     * These commands are sent as nibbles because
-     * the LCD has not entered 4-bit mode yet.
+     * These are sent as individual nibbles because the LCD has
+     * not entered 4-bit mode yet.
      */
     LCD_WriteNibble(lcd, 0x30U, 0U);
     HAL_Delay(5U);
@@ -377,15 +399,17 @@ void LCD_I2C_Init(
 
 
     /*
-     * Tell the LCD to enter 4-bit communication mode.
+     * This nibble instructs the LCD to begin using 4-bit mode.
+     * From this point forward, complete bytes can be sent as two
+     * separate nibbles.
      */
     LCD_WriteNibble(lcd, 0x20U, 0U);
     HAL_Delay(1U);
 
 
     /*
-     * Configure the LCD for:
-     * - 4-bit operation.
+     * Function set:
+     * - 4-bit communication.
      * - Two display lines.
      * - 5x8 character font.
      */
@@ -393,28 +417,27 @@ void LCD_I2C_Init(
 
 
     /*
-     * Turn the display off while completing setup.
+     * Turn the display off temporarily while the remaining setup
+     * commands are sent.
      */
     LCD_I2C_Command(lcd, 0x08U);
 
 
     /*
-     * Clear any existing characters from the display.
+     * Remove any old characters and return the cursor home.
      */
     LCD_I2C_Clear(lcd);
 
 
     /*
-     * Configure the cursor to move from left to right
-     * after each character is written.
+     * Configure entry mode so the cursor moves one position to
+     * the right after each character is displayed.
      */
     LCD_I2C_Command(lcd, 0x06U);
 
 
     /*
-     * Turn the display on.
-     *
-     * The cursor is disabled.
+     * Turn the display on and leave the cursor invisible.
      */
     LCD_I2C_Command(lcd, 0x0CU);
 }
